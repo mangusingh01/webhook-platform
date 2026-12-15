@@ -1,0 +1,29 @@
+spring:
+  datasource:
+    url: ${DATABASE_URL:jdbc:postgresql://localhost:54329/webhooks}
+    username: ${DATABASE_USER:webhooks}
+    password: ${DATABASE_PASSWORD:local-only}
+    hikari:
+      maximum-pool-size: 16
+      connection-timeout: 3000
+  mvc:
+    problemdetails:
+      enabled: true
+server:
+  port: ${PORT:8080}
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+platform:
+  admin-key: ${ADMIN_KEY:local-development-key}
+  allowed-hosts: ${ALLOWED_HOSTS:localhost,receivers}
+  worker-enabled: ${WORKER_ENABLED:true}
+  concurrency: ${WORKER_CONCURRENCY:8}
+  timeout-ms: ${DELIVERY_TIMEOUT_MS:2000}
+  lease-ms: ${LEASE_MS:10000}
+  max-attempts: ${MAX_ATTEMPTS:8}
+  base-backoff-ms: ${BASE_BACKOFF_MS:500}
+  max-backoff-ms: ${MAX_BACKOFF_MS:60000}
+  backlog-limit: ${BACKLOG_LIMIT:10000}

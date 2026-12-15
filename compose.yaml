@@ -1,0 +1,31 @@
+name: mangu-webhooks
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: webhooks
+      POSTGRES_USER: webhooks
+      POSTGRES_PASSWORD: local-only
+    ports: ["127.0.0.1:54329:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U webhooks"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  app:
+    build: .
+    ports: ["127.0.0.1:8080:8080"]
+    environment:
+      DATABASE_URL: jdbc:postgresql://db:5432/webhooks
+      ALLOWED_HOSTS: receivers
+    depends_on:
+      db:
+        condition: service_healthy
+  receivers:
+    image: python:3.12-alpine
+    command: ["python", "/demo/receivers.py"]
+    volumes: ["./demo:/demo:ro"]
+    ports: ["127.0.0.1:9090:9090"]
+volumes:
+  pgdata:

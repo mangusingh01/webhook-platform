@@ -1,0 +1,63 @@
+{
+  "measured_at": "2026-12-15T23:37:58+0530",
+  "client_platform": "macOS-26.5.2-arm64-arm-64bit",
+  "client_cpu_count": 8,
+  "payload_data_bytes": 256,
+  "admission_threads": 8,
+  "baseline": {
+    "accepted": 60,
+    "acceptance_seconds": 0.07081320800352842,
+    "acceptance_events_per_second": 847.2995602319044,
+    "recovery_seconds": null,
+    "healthy_delivered_before_recovery": null,
+    "customers": {
+      "healthy": {
+        "events": 60,
+        "p95_delivery_ms": 1430.9170246124268,
+        "received_attempts": 60,
+        "duplicate_attempts": 0,
+        "unique_business_effects": 60,
+        "invalid_signatures": 0
+      }
+    }
+  },
+  "mixed": {
+    "accepted": 300,
+    "acceptance_seconds": 0.28629654098767787,
+    "acceptance_events_per_second": 1047.8645636620245,
+    "recovery_seconds": 4.079021665966138,
+    "healthy_delivered_before_recovery": 60,
+    "customers": {
+      "healthy": {
+        "events": 60,
+        "p95_delivery_ms": 1408.8151454925537,
+        "received_attempts": 60,
+        "duplicate_attempts": 0,
+        "unique_business_effects": 60,
+        "invalid_signatures": 0
+      },
+      "failing": {
+        "events": 120,
+        "p95_delivery_ms": 8137.281656265259,
+        "received_attempts": 307,
+        "duplicate_attempts": 187,
+        "unique_business_effects": 120,
+        "invalid_signatures": 0
+      },
+      "slow": {
+        "events": 120,
+        "p95_delivery_ms": 8873.175621032715,
+        "received_attempts": 123,
+        "duplicate_attempts": 3,
+        "unique_business_effects": 120,
+        "invalid_signatures": 0
+      }
+    }
+  },
+  "healthy_p95_impact_ratio": 0.9845540455947406,
+  "definitions": {
+    "latency": "client POST start to receiver first successful processing; includes acceptance and queue time",
+    "recovery": "time from issuing receiver recovery until all unique effects observed (100 ms polling)",
+    "duplicates": "receiver requests beyond first per event, including failed retries; not duplicate business effects"
+  }
+}
