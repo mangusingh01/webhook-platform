@@ -2,6 +2,235 @@
 
 Java 21 / Spring Boot / PostgreSQL portfolio project for Mangu Singh. Accepts JSON events durably, dispatches signed HTTP webhooks, and retains every delivery attempt. A single deployable service contains an API and a bounded worker; PostgreSQL is the durable queue.
 
+[Run locally](#run) · [Architecture](#architecture) · [Delivery lifecycle](#delivery-lifecycle-and-replay) · [Crash recovery](#crash-recovery-and-duplicate-delivery) · [Tenant isolation](#fair-scheduling-and-tenant-isolation) · [Data model](#data-model) · [REST API](#rest-api)
+
+## Architecture
+
+The API and worker are modules in one Spring Boot application. PostgreSQL is both the durable event store and the outgoing queue. Customer endpoints run outside the platform.
+
+```mermaid
+flowchart TB
+    producer["Producer application"]
+    operator["Operator"]
+    subgraph service["Spring Boot application - Java 21"]
+        api["REST API: validation and idempotency"]
+        worker["Worker: scheduling, signing, and delivery"]
+    end
+    subgraph db["PostgreSQL"]
+        customers[("Customer settings and scheduling")]
+        queue[("Events and delivery jobs")]
+        history[("Attempt history")]
+    end
+    receiver["Customer webhook endpoint"]
+    producer -->|"JSON and Idempotency-Key"| api
+    api -->|"202 after commit"| producer
+    operator -->|"Inspect, replay, rotate secrets"| api
+    api -->|"Atomic event and job creation"| queue
+    api --> customers
+    api -->|"Read history"| history
+    worker <-->|"Reserve customer rate slot"| customers
+    worker <-->|"Claim lease and update state"| queue
+    worker -->|"Record each attempt"| history
+    worker -->|"Signed HTTP POST"| receiver
+    receiver -->|"Response or timeout"| worker
+```
+
+`202 Accepted` means persistence, not delivery. Event and job creation share one database transaction: both commit or neither does. This applies the transactional outbox principle without requiring Kafka or Debezium. The producer's own business transaction is outside this boundary; a producer with a separate database still needs its own outbox to submit events reliably.
+
+## Acceptance and delivery
+
+Claiming and completion use separate short transactions. No database transaction remains open while the worker waits for HTTP.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as Producer
+    participant A as REST API
+    participant DB as PostgreSQL
+    participant W as Worker
+    participant R as Customer receiver
+    P->>A: POST JSON with Idempotency-Key
+    A->>DB: BEGIN and lock customer
+    A->>DB: Check key, payload, and backlog
+    alt Same key and same payload already exist
+        DB-->>A: Existing event ID
+        A->>DB: COMMIT
+        A-->>P: 200 with existing event ID
+    else New key and admission allowed
+        A->>DB: INSERT event and PENDING job
+        A->>DB: COMMIT
+        A-->>P: 202 with new event ID
+    end
+    Note over A,DB: Conflicting payload returns 409, full backlog returns 429.
+    W->>W: Reserve an HTTP slot
+    W->>DB: BEGIN and lock eligible customer
+    W->>DB: Reserve rate slot, set lease and token, record STARTED attempt
+    W->>DB: COMMIT
+    W->>R: Signed POST with stable event ID
+    R-->>W: HTTP response or timeout
+    W->>DB: BEGIN and lock customer
+    W->>DB: Verify token and unexpired lease, record outcome
+    W->>DB: COMMIT
+    W->>W: Release HTTP slot
+```
+
+## Delivery lifecycle and replay
+
+The default budget is eight attempts per delivery generation. Transient failures get exponential backoff with equal jitter. Recovery marks an expired unfinished attempt `UNKNOWN`: the sender cannot determine whether the receiver processed it.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: Event and initial job commit
+    state "PENDING" as Pending
+    state "IN_FLIGHT" as InFlight
+    state "DELIVERED" as Delivered
+    state "FAILED" as Failed
+    Pending --> InFlight: Claim due job
+    InFlight --> Delivered: 2xx and valid ownership
+    InFlight --> Pending: Retryable failure with budget remaining
+    InFlight --> Failed: Nonretryable response or exhausted budget
+    InFlight --> InFlight: Expired lease reclaimed with new token
+    InFlight --> Failed: Expired final attempt recovered
+    Delivered --> [*]
+    Failed --> [*]
+    note right of Pending
+        Retry network errors, 408, 429, and 5xx.
+        Wait until due_at before claiming.
+    end note
+    note right of Failed
+        Replay inserts a NEW delivery generation.
+        Original state and attempt history remain.
+        The event ID stays the same.
+    end note
+```
+
+Replay creates a new row with a fresh attempt budget; it does not reset the failed row. Only the latest terminal failed generation can be replayed. Active or delivered events return `409`.
+
+## Crash recovery and duplicate delivery
+
+Requests time out after 2 seconds by default; leases expire after 10 seconds. Each claim has a UUID fencing token. Completion requires the current token and an unexpired lease, so an old worker cannot overwrite a new owner's result.
+
+This failure scenario shows why receiver deduplication is still necessary:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Worker A
+    participant DB as PostgreSQL
+    participant R as Customer receiver
+    participant B as Worker B
+    A->>DB: Claim event E with token A and 10-second lease
+    A->>R: POST event E
+    R->>R: Atomically record E and apply business effect
+    R--xA: Acknowledgement lost
+    Note over A: Process pauses before recording completion
+    Note over DB: Lease expires
+    B->>DB: Reclaim E with token B, old attempt becomes UNKNOWN
+    B->>R: Retry E with a new attempt ID
+    R->>R: E already processed, skip business effect
+    R-->>B: 200 OK
+    B->>DB: Complete with token B and valid lease
+    DB-->>B: Mark DELIVERED
+    Note over A: Old process resumes
+    A->>DB: Try completion with token A
+    DB-->>A: Reject stale completion
+```
+
+Fencing protects sender database state; it cannot retract an HTTP request. Receivers must deduplicate by stable event ID and commit that record with their business change. The demo uses in-memory deduplication; production requires durable storage. A permanently crashed worker follows the same recovery path without the final stale-completion step.
+
+## Fair scheduling and tenant isolation
+
+The worker polls every 20 ms and reserves an HTTP slot before claiming. The logical customer queues below are groups of rows in one PostgreSQL table, not separate brokers.
+
+```mermaid
+flowchart TB
+    capacity{"HTTP slot available?"}
+    wait["Wait for a later poll"]
+    subgraph backlog["PostgreSQL backlog by customer"]
+        healthy["Healthy customer: ready events"]
+        failing["Failing customer: events and delayed retries"]
+        slow["Slow customer: ready events"]
+    end
+    eligible["Require due work, available rate slot, and no unexpired lease"]
+    fair["Choose least recently served eligible customer\nFOR UPDATE SKIP LOCKED, recheck after locking"]
+    claim["Reserve rate slot and scheduling turn\nClaim one job with lease and token"]
+    send["Send HTTP outside transaction\nDefault timeout: 2 seconds"]
+    finish["Record outcome and release HTTP slot"]
+    capacity -->|"Yes"| eligible
+    capacity -->|"No"| wait
+    healthy --> eligible
+    failing --> eligible
+    slow --> eligible
+    eligible --> fair
+    fair -->|"Customer available"| claim
+    fair -->|"None available, release slot"| wait
+    claim --> send
+    send --> finish
+```
+
+| Control | Behavior | Tradeoff |
+|---|---|---|
+| Process concurrency | Eight HTTP slots per worker process by default | Bounded concurrency, not a cluster-wide eight-request limit |
+| Customer concurrency | One unexpired lease across workers | One slow customer cannot claim every slot; limits per-customer throughput |
+| Fairness | Least recently served eligible customer gets priority | Large backlogs cannot continually jump ahead; no strict event ordering |
+| Rate limiting | Persist one dispatch reservation every `1/ratePerSecond` seconds | Shared across workers; idle time does not build burst credits |
+| Admission | Default 10,000 active jobs per customer | New events receive 429 when that customer's backlog is full |
+
+Many slow customers can still occupy all slots. A paused worker can resume after lease expiry and send an overlapping request: the lease limit governs database ownership, not remote execution. Later events may overtake delayed retries. These choices favor progress and isolation over strict ordering.
+
+## Data model
+
+An event is the immutable notification; a delivery is one generation of work; an attempt is one claim within that generation. Separate records preserve history across retries and replay.
+
+```mermaid
+erDiagram
+    CUSTOMERS ||--o{ EVENTS : owns
+    CUSTOMERS ||--o{ DELIVERIES : schedules
+    EVENTS ||--|{ DELIVERIES : has
+    DELIVERIES ||--o{ ATTEMPTS : records
+    CUSTOMERS {
+        uuid id PK
+        text endpoint
+        text secret
+        text previous_secret
+        timestamptz previous_until
+        integer rate_per_second
+        timestamptz next_allowed_at
+        bigint turn
+    }
+    EVENTS {
+        uuid id PK
+        uuid customer_id FK
+        varchar idempotency_key
+        text payload
+        timestamptz created_at
+    }
+    DELIVERIES {
+        uuid id PK
+        uuid event_id FK
+        uuid customer_id FK
+        integer generation
+        text state
+        integer attempts
+        timestamptz due_at
+        timestamptz lease_until
+        uuid token
+        timestamptz completed_at
+    }
+    ATTEMPTS {
+        uuid id PK
+        uuid delivery_id FK
+        integer attempt_no
+        timestamptz started_at
+        timestamptz finished_at
+        text outcome
+        integer http_status
+        text error
+    }
+```
+
+Unique constraints enforce `(customer_id, idempotency_key)`, `(event_id, generation)`, and `(delivery_id, attempt_no)`. The attempt ID is also the fencing token. A `STARTED` record proves a claim occurred, not that the receiver saw a request.
+
 ## Run
 
 Requires Docker with Compose. Ports 8080, 9090, and 54329 must be free.
